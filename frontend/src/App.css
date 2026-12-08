@@ -1,0 +1,73 @@
+.container {
+  max-width: 800px;
+  margin: 50px auto;
+  padding: 25px;
+  font-family: Arial, sans-serif;
+}
+
+h1 {
+  text-align: center;
+  color: #1e293b;
+}
+
+.container > p {
+  text-align: center;
+  color: #64748b;
+}
+
+form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 30px 0;
+}
+
+input {
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 15px;
+}
+
+button {
+  padding: 10px 15px;
+  border: none;
+  border-radius: 6px;
+  background-color: #2563eb;
+  color: white;
+  cursor: pointer;
+  margin-right: 8px;
+}
+
+button:hover {
+  background-color: #1d4ed8;
+}
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.task-card {
+  padding: 18px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background-color: #f8fafc;
+}
+
+.task-card h3 {
+  color: #1e293b;
+}
+
+.task-card p {
+  color: #64748b;
+}
+
+.task-card button:last-child {
+  background-color: #dc2626;
+}
+
+.task-card button:last-child:hover {
+  background-color: #b91c1c;
+}
