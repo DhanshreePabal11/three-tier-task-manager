@@ -1,37 +1,66 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
+import { LoginScreen, RegisterScreen } from "./components/AuthScreens";
+import { DashboardScreen } from "./components/DashboardScreen";
 import {
   BrandIcon,
-  CheckCircleIcon,
-  CheckIcon,
-  ClockIcon,
-  CloseIcon,
-  EditIcon,
+  DashboardIcon,
   ListIcon,
-  PlusIcon,
+  LogoutIcon,
   RefreshIcon,
-  SearchIcon,
-  TrashIcon,
 } from "./components/Icons";
+import { TaskManagementScreen } from "./components/TaskManagementScreen";
 
 const API_URL = "/api";
+const TOKEN_STORAGE_KEY = "tm_token";
+const USER_STORAGE_KEY = "tm_user";
+
+function loadStoredToken() {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function loadStoredUser() {
+  try {
+    const raw = localStorage.getItem(USER_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getInitials(name = "") {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "U";
+  if (parts.length === 1) return parts[0][0].toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+async function parseErrorDetail(response, fallback) {
+  try {
+    const data = await response.json();
+    if (typeof data?.detail === "string") return data.detail;
+    if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+      return data.detail[0].msg;
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  return fallback;
+}
 
 function App() {
+  const [token, setToken] = useState(() => loadStoredToken());
+  const [user, setUser] = useState(() => loadStoredUser());
+  const [authView, setAuthView] = useState("login");
+  const [activeScreen, setActiveScreen] = useState("dashboard");
+
   const [tasks, setTasks] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-
-  const [searchQuery, setSearchQuery] = useState("");
-  const [filter, setFilter] = useState("all");
-
-  const [editingId, setEditingId] = useState(null);
-  const [editTitle, setEditTitle] = useState("");
-  const [editDescription, setEditDescription] = useState("");
-  const [savingEdit, setSavingEdit] = useState(false);
 
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
@@ -54,54 +83,172 @@ function App() {
     };
   }, []);
 
-  const fetchTasks = useCallback(async ({ silent = false } = {}) => {
-    if (!silent) setLoading(true);
+  const clearSession = useCallback(() => {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+    setToken("");
+    setUser(null);
+    setTasks([]);
     setError("");
-    try {
-      const response = await fetch(`${API_URL}/tasks`);
-      if (!response.ok) {
-        throw new Error(`Failed to load tasks (${response.status})`);
-      }
-      const data = await response.json();
-      setTasks(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setError(err.message || "Unable to connect to the task service.");
-    } finally {
-      if (!silent) setLoading(false);
-    }
   }, []);
 
+  const persistSession = useCallback((accessToken, userData) => {
+    localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(userData));
+    setToken(accessToken);
+    setUser(userData);
+  }, []);
+
+  const fetchTasks = useCallback(
+    async ({ silent = false, activeToken = token } = {}) => {
+      if (!activeToken) return;
+      if (!silent) setLoading(true);
+      setError("");
+      try {
+        const response = await fetch(`${API_URL}/tasks`, {
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+          },
+        });
+        if (response.status === 401) {
+          clearSession();
+          showToast("Session expired. Please sign in again.", "error");
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(`Failed to load tasks (${response.status})`);
+        }
+        const data = await response.json();
+        setTasks(Array.isArray(data) ? data : []);
+      } catch (err) {
+        setError(err.message || "Unable to connect to the task service.");
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [token, clearSession, showToast]
+  );
+
+  // Verify existing token on mount and load user's tasks
   useEffect(() => {
-    fetchTasks();
-  }, [fetchTasks]);
+    if (!token) return;
 
-  const addTask = async (e) => {
-    e.preventDefault();
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle || submitting) return;
+    let cancelled = false;
+    const verifyAndLoad = async () => {
+      try {
+        const meRes = await fetch(`${API_URL}/auth/me`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (meRes.status === 401) {
+          if (!cancelled) clearSession();
+          return;
+        }
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          if (!cancelled) {
+            localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(meData));
+            setUser(meData);
+          }
+        }
+        if (!cancelled) {
+          await fetchTasks({ activeToken: token });
+        }
+      } catch {
+        if (!cancelled) {
+          setError("Unable to verify session with server.");
+        }
+      }
+    };
 
-    setSubmitting(true);
-    setError("");
+    verifyAndLoad();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, clearSession, fetchTasks]);
+
+  const handleLogin = async ({ email, password }) => {
+    try {
+      const response = await fetch(`${API_URL}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+
+      if (!response.ok) {
+        const detail = await parseErrorDetail(
+          response,
+          "Invalid email or password."
+        );
+        return { ok: false, error: detail };
+      }
+
+      const data = await response.json();
+      setTasks([]);
+      persistSession(data.access_token, data.user);
+      setActiveScreen("dashboard");
+      showToast(`Welcome back, ${data.user.name}`);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Unable to connect to authentication server." };
+    }
+  };
+
+  const handleRegister = async ({ name, email, password }) => {
+    try {
+      const response = await fetch(`${API_URL}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email, password }),
+      });
+
+      if (!response.ok) {
+        const detail = await parseErrorDetail(
+          response,
+          "Could not create account."
+        );
+        return { ok: false, error: detail };
+      }
+
+      const data = await response.json();
+      setTasks([]);
+      persistSession(data.access_token, data.user);
+      setActiveScreen("dashboard");
+      showToast("Account created successfully");
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Unable to connect to authentication server." };
+    }
+  };
+
+  const handleLogout = () => {
+    clearSession();
+    setAuthView("login");
+  };
+
+  const addTask = async ({ title, description }) => {
     try {
       const response = await fetch(`${API_URL}/tasks`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: trimmedTitle,
-          description: description.trim() || null,
-        }),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ title, description }),
       });
-      if (!response.ok) {
-        throw new Error("Could not create task.");
+      if (response.status === 401) {
+        clearSession();
+        return false;
       }
-      setTitle("");
-      setDescription("");
+      if (!response.ok) {
+        const detail = await parseErrorDetail(response, "Could not create task.");
+        throw new Error(detail);
+      }
       await fetchTasks({ silent: true });
       showToast("Task added");
+      return true;
     } catch (err) {
       showToast(err.message || "Failed to add task", "error");
-    } finally {
-      setSubmitting(false);
+      return false;
     }
   };
 
@@ -109,16 +256,52 @@ function App() {
     try {
       const response = await fetch(`${API_URL}/tasks/${task.id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ completed: !task.completed }),
       });
+      if (response.status === 401) {
+        clearSession();
+        return false;
+      }
       if (!response.ok) {
         throw new Error("Could not update task status.");
       }
       await fetchTasks({ silent: true });
       showToast(task.completed ? "Marked as pending" : "Task completed");
+      return true;
     } catch (err) {
       showToast(err.message || "Failed to update task", "error");
+      return false;
+    }
+  };
+
+  const updateTask = async (id, payload) => {
+    try {
+      const response = await fetch(`${API_URL}/tasks/${id}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (response.status === 401) {
+        clearSession();
+        return false;
+      }
+      if (!response.ok) {
+        const detail = await parseErrorDetail(response, "Could not save changes.");
+        throw new Error(detail);
+      }
+      await fetchTasks({ silent: true });
+      showToast("Task updated");
+      return true;
+    } catch (err) {
+      showToast(err.message || "Failed to update task", "error");
+      return false;
     }
   };
 
@@ -126,57 +309,23 @@ function App() {
     try {
       const response = await fetch(`${API_URL}/tasks/${id}`, {
         method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
       });
+      if (response.status === 401) {
+        clearSession();
+        return false;
+      }
       if (!response.ok) {
         throw new Error("Could not delete task.");
       }
-      if (editingId === id) {
-        setEditingId(null);
-      }
       await fetchTasks({ silent: true });
       showToast("Task deleted");
+      return true;
     } catch (err) {
       showToast(err.message || "Failed to delete task", "error");
-    }
-  };
-
-  const startEditing = (task) => {
-    setEditingId(task.id);
-    setEditTitle(task.title);
-    setEditDescription(task.description || "");
-  };
-
-  const cancelEditing = () => {
-    setEditingId(null);
-    setEditTitle("");
-    setEditDescription("");
-  };
-
-  const saveEdit = async (e, id) => {
-    e.preventDefault();
-    const trimmedTitle = editTitle.trim();
-    if (!trimmedTitle || savingEdit) return;
-
-    setSavingEdit(true);
-    try {
-      const response = await fetch(`${API_URL}/tasks/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: trimmedTitle,
-          description: editDescription.trim() || null,
-        }),
-      });
-      if (!response.ok) {
-        throw new Error("Could not save changes.");
-      }
-      setEditingId(null);
-      await fetchTasks({ silent: true });
-      showToast("Task updated");
-    } catch (err) {
-      showToast(err.message || "Failed to update task", "error");
-    } finally {
-      setSavingEdit(false);
+      return false;
     }
   };
 
@@ -188,348 +337,144 @@ function App() {
     return { total, completed, pending, rate };
   }, [tasks]);
 
-  const filteredTasks = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return tasks.filter((task) => {
-      if (filter === "pending" && task.completed) return false;
-      if (filter === "completed" && !task.completed) return false;
-      if (!query) return true;
-      const inTitle = task.title?.toLowerCase().includes(query);
-      const inDesc = task.description?.toLowerCase().includes(query);
-      return inTitle || inDesc;
-    });
-  }, [tasks, filter, searchQuery]);
+  if (!token || !user) {
+    return (
+      <>
+        {authView === "register" ? (
+          <RegisterScreen
+            onRegister={handleRegister}
+            onSwitchToLogin={() => setAuthView("login")}
+          />
+        ) : (
+          <LoginScreen
+            onLogin={handleLogin}
+            onSwitchToRegister={() => setAuthView("register")}
+          />
+        )}
+      </>
+    );
+  }
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand">
-            <div className="brand-icon" aria-hidden="true">
-              <BrandIcon />
+    <div className="app-layout">
+      <aside className="sidebar" aria-label="Primary navigation">
+        <div className="sidebar-brand">
+          <div className="sidebar-logo" aria-hidden="true">
+            <BrandIcon size={20} />
+          </div>
+          <div>
+            <div className="sidebar-title">Task Manager</div>
+            <div className="sidebar-caption">Three-Tier App</div>
+          </div>
+        </div>
+
+        <nav className="sidebar-nav">
+          <div className="nav-section-label">Workspace</div>
+          <button
+            type="button"
+            className={`nav-item ${
+              activeScreen === "dashboard" ? "active" : ""
+            }`}
+            onClick={() => setActiveScreen("dashboard")}
+          >
+            <DashboardIcon size={17} />
+            Dashboard
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${activeScreen === "tasks" ? "active" : ""}`}
+            onClick={() => setActiveScreen("tasks")}
+          >
+            <ListIcon size={17} />
+            Task Management
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="user-chip">
+            <div className="user-avatar" aria-hidden="true">
+              {getInitials(user.name)}
             </div>
-            <div>
-              <h1 className="brand-title">TaskFlow</h1>
-              <p className="brand-subtitle">Organize and track your daily work</p>
+            <div className="user-meta">
+              <div className="user-name">{user.name}</div>
+              <div className="user-email">{user.email}</div>
             </div>
           </div>
 
-          <div className="topbar-actions">
-            <div className="progress-pill" title="Overall completion progress">
-              <span>{stats.rate}% complete</span>
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  style={{ width: `${stats.rate}%` }}
-                />
-              </div>
-            </div>
+          <button
+            type="button"
+            className="logout-btn"
+            onClick={handleLogout}
+          >
+            <LogoutIcon size={15} />
+            Sign Out
+          </button>
+        </div>
+      </aside>
 
+      <div className="content-column">
+        <header className="page-header">
+          <div>
+            <h1 className="page-header-title">
+              {activeScreen === "dashboard"
+                ? "Dashboard"
+                : "Task Management"}
+            </h1>
+            <p className="page-header-sub">
+              {activeScreen === "dashboard"
+                ? `Welcome back, ${user.name}. Here is an overview of your tasks.`
+                : "Create, edit, complete, and organize your personal tasks."}
+            </p>
+          </div>
+
+          <div className="page-header-actions">
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => fetchTasks()}
               disabled={loading}
-              title="Refresh tasks"
             >
               <RefreshIcon size={14} />
               Refresh
             </button>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="main-content">
-        {error && (
-          <div className="error-banner" role="alert">
-            <span>{error}</span>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => fetchTasks()}
-            >
-              Retry
-            </button>
-          </div>
-        )}
-
-        <section className="stats-grid" aria-label="Task summary">
-          <div className="stat-card">
-            <div>
-              <div className="stat-label">Total Tasks</div>
-              <div className="stat-value">{stats.total}</div>
-            </div>
-            <div className="stat-icon stat-icon--total" aria-hidden="true">
-              <ListIcon />
-            </div>
-          </div>
-
-          <div className="stat-card">
-            <div>
-              <div className="stat-label">Pending</div>
-              <div className="stat-value">{stats.pending}</div>
-            </div>
-            <div className="stat-icon stat-icon--pending" aria-hidden="true">
-              <ClockIcon />
-            </div>
-          </div>
-
-          <div className="stat-card">
-            <div>
-              <div className="stat-label">Completed</div>
-              <div className="stat-value">{stats.completed}</div>
-            </div>
-            <div className="stat-icon stat-icon--completed" aria-hidden="true">
-              <CheckCircleIcon />
-            </div>
-          </div>
-        </section>
-
-        <div className="workspace-grid">
-          <aside className="panel-card create-panel">
-            <div className="panel-header">
-              <div>
-                <h2 className="panel-title">New Task</h2>
-                <p className="panel-subtitle">Add an item to your queue</p>
-              </div>
-            </div>
-
-            <form className="task-form" onSubmit={addTask}>
-              <div className="field-group">
-                <label className="field-label" htmlFor="task-title">
-                  Title<span className="field-required">*</span>
-                </label>
-                <input
-                  id="task-title"
-                  type="text"
-                  className="input-control"
-                  placeholder="e.g. Finalize Q4 roadmap"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  required
-                />
-              </div>
-
-              <div className="field-group">
-                <label className="field-label" htmlFor="task-desc">
-                  Description
-                </label>
-                <textarea
-                  id="task-desc"
-                  className="input-control textarea-control"
-                  placeholder="Add context, links, or acceptance criteria..."
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                />
-              </div>
-
+        <main className="page-body">
+          {error && (
+            <div className="error-banner" role="alert">
+              <span>{error}</span>
               <button
-                type="submit"
-                className="btn btn-primary btn-full"
-                disabled={submitting || !title.trim()}
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => fetchTasks()}
               >
-                <PlusIcon size={16} />
-                {submitting ? "Adding..." : "Add Task"}
+                Retry
               </button>
-            </form>
-          </aside>
-
-          <section className="panel-card tasks-panel" aria-label="Task list">
-            <div className="tasks-toolbar">
-              <div className="search-box">
-                <span className="search-icon" aria-hidden="true">
-                  <SearchIcon />
-                </span>
-                <input
-                  type="text"
-                  className="search-input"
-                  placeholder="Search tasks..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  aria-label="Search tasks"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="search-clear"
-                    onClick={() => setSearchQuery("")}
-                    aria-label="Clear search"
-                  >
-                    <CloseIcon size={13} />
-                  </button>
-                )}
-              </div>
-
-              <div className="filter-tabs" role="tablist" aria-label="Filter tasks">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === "all"}
-                  className={`filter-tab ${filter === "all" ? "active" : ""}`}
-                  onClick={() => setFilter("all")}
-                >
-                  All <span className="tab-count">{stats.total}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === "pending"}
-                  className={`filter-tab ${filter === "pending" ? "active" : ""}`}
-                  onClick={() => setFilter("pending")}
-                >
-                  Pending <span className="tab-count">{stats.pending}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === "completed"}
-                  className={`filter-tab ${filter === "completed" ? "active" : ""}`}
-                  onClick={() => setFilter("completed")}
-                >
-                  Completed <span className="tab-count">{stats.completed}</span>
-                </button>
-              </div>
             </div>
+          )}
 
-            {loading ? (
-              <div className="skeleton-list" aria-busy="true" aria-label="Loading tasks">
-                <div className="skeleton-item" />
-                <div className="skeleton-item" />
-                <div className="skeleton-item" />
-              </div>
-            ) : filteredTasks.length === 0 ? (
-              <div className="empty-state">
-                <div className="empty-icon" aria-hidden="true">
-                  <ListIcon size={22} />
-                </div>
-                <h3 className="empty-title">
-                  {tasks.length === 0
-                    ? "No tasks yet"
-                    : "No matching tasks"}
-                </h3>
-                <p className="empty-desc">
-                  {tasks.length === 0
-                    ? "Create your first task using the form on the left to get started."
-                    : "Try adjusting your search query or switching the status filter."}
-                </p>
-              </div>
-            ) : (
-              <div className="task-list">
-                {filteredTasks.map((task) => {
-                  const isEditing = editingId === task.id;
-                  return (
-                    <article
-                      key={task.id}
-                      className={`task-item ${
-                        task.completed ? "task-item--completed" : ""
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        className={`task-checkbox ${
-                          task.completed ? "checked" : ""
-                        }`}
-                        onClick={() => toggleTask(task)}
-                        aria-label={
-                          task.completed
-                            ? `Mark "${task.title}" as pending`
-                            : `Mark "${task.title}" as completed`
-                        }
-                      >
-                        <CheckIcon size={12} />
-                      </button>
-
-                      <div className="task-body">
-                        {isEditing ? (
-                          <form
-                            className="edit-form"
-                            onSubmit={(e) => saveEdit(e, task.id)}
-                          >
-                            <input
-                              type="text"
-                              className="input-control"
-                              value={editTitle}
-                              onChange={(e) => setEditTitle(e.target.value)}
-                              placeholder="Task title"
-                              autoFocus
-                              required
-                            />
-                            <textarea
-                              className="input-control textarea-control"
-                              value={editDescription}
-                              onChange={(e) => setEditDescription(e.target.value)}
-                              placeholder="Description (optional)"
-                            />
-                            <div className="edit-actions">
-                              <button
-                                type="submit"
-                                className="btn btn-primary btn-sm"
-                                disabled={savingEdit || !editTitle.trim()}
-                              >
-                                {savingEdit ? "Saving..." : "Save changes"}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                onClick={cancelEditing}
-                                disabled={savingEdit}
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          </form>
-                        ) : (
-                          <>
-                            <div className="task-top-row">
-                              <h3 className="task-title">{task.title}</h3>
-                              <span
-                                className={`status-badge ${
-                                  task.completed
-                                    ? "status-badge--completed"
-                                    : "status-badge--pending"
-                                }`}
-                              >
-                                <span className="status-dot" />
-                                {task.completed ? "Completed" : "Pending"}
-                              </span>
-                            </div>
-                            {task.description && (
-                              <p className="task-desc">{task.description}</p>
-                            )}
-                          </>
-                        )}
-                      </div>
-
-                      {!isEditing && (
-                        <div className="task-actions">
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            onClick={() => startEditing(task)}
-                            aria-label={`Edit "${task.title}"`}
-                            title="Edit task"
-                          >
-                            <EditIcon size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-danger-ghost"
-                            onClick={() => deleteTask(task.id)}
-                            aria-label={`Delete "${task.title}"`}
-                            title="Delete task"
-                          >
-                            <TrashIcon size={15} />
-                          </button>
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
-      </main>
+          {activeScreen === "dashboard" ? (
+            <DashboardScreen
+              tasks={tasks}
+              stats={stats}
+              loading={loading}
+              onOpenTasks={() => setActiveScreen("tasks")}
+            />
+          ) : (
+            <TaskManagementScreen
+              tasks={tasks}
+              stats={stats}
+              loading={loading}
+              onAddTask={addTask}
+              onToggleTask={toggleTask}
+              onUpdateTask={updateTask}
+              onDeleteTask={deleteTask}
+            />
+          )}
+        </main>
+      </div>
 
       {toast && (
         <div
